@@ -2,9 +2,12 @@ package com.alphanav.app
 
 import android.Manifest
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Paint
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,13 +31,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.alphanav.locationcore.LocationEngine
@@ -44,7 +45,6 @@ import com.alphanav.mapcore.MapImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -54,7 +54,7 @@ fun MapScreen() {
     val engine = remember { LocationEngine(context) }
 
     var loaded by remember { mutableStateOf<MapRepository.Loaded?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var errorText by remember { mutableStateOf<String?>(null) }
     var fix by remember { mutableStateOf<LocationFix?>(null) }
     var gpsStatus by remember { mutableStateOf("GPS не запущен") }
     var gpsActive by remember { mutableStateOf(false) }
@@ -68,8 +68,8 @@ fun MapScreen() {
                 )
             }
             runCatching { MapRepository.load(context, uri) }
-                .onSuccess { loaded = it; error = null }
-                .onFailure { error = it.message ?: it.toString() }
+                .onSuccess { loaded = it; errorText = null }
+                .onFailure { errorText = it.message ?: it.toString() }
         }
     }
 
@@ -92,7 +92,7 @@ fun MapScreen() {
                 gpsStatus = if (f.isUsable) {
                     "GPS: ${"%.5f".format(f.lat)}, ${"%.5f".format(f.lon)}, ±${f.accuracyMeters.roundToInt()} м"
                 } else {
-                    "GPS: сигнал слабый (${f.accuracyMeters.roundToInt()} м)"
+                    "GPS: сигнал слабый (±${f.accuracyMeters.roundToInt()} м)"
                 }
             }
         }.onFailure { gpsStatus = it.message ?: "Ошибка GPS" }
@@ -106,8 +106,9 @@ fun MapScreen() {
         ) {
             Button(onClick = { openTree.launch(null) }) { Text("Карта") }
             Button(onClick = {
-                if (!engine.hasPermission()) askPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
-                else {
+                if (!engine.hasPermission()) {
+                    askPermission.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                } else {
                     gpsActive = true
                     gpsStatus = if (engine.isGpsEnabled()) "GPS запускается…" else "GPS в системе выключен"
                 }
@@ -115,7 +116,7 @@ fun MapScreen() {
         }
 
         Text(
-            text = error ?: loaded?.let { "${it.mapName} + ${it.imageName}" } ?: "Карта не открыта",
+            text = errorText ?: loaded?.let { "${it.mapName} + ${it.imageName}" } ?: "Карта не открыта",
             style = MaterialTheme.typography.bodySmall,
             modifier = Modifier.padding(horizontal = 12.dp)
         )
@@ -146,7 +147,13 @@ fun MapScreen() {
     }
 }
 
-private data class RegionDraw(val rect: Rect, val bitmap: ImageBitmap)
+private class RegionDraw(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+    val bitmap: Bitmap
+)
 
 @Composable
 private fun MapCanvas(
@@ -203,14 +210,13 @@ private fun MapCanvas(
     LaunchedEffect(visible, sample) {
         if (visible.width < 1f || visible.height < 1f) return@LaunchedEffect
         delay(60)
-        val src = Rect(
-            visible.left.toInt(),
-            visible.top.toInt(),
-            visible.right.toInt().coerceAtLeast(visible.left.toInt() + 1),
-            visible.bottom.toInt().coerceAtLeast(visible.top.toInt() + 1)
-        )
+        val left = visible.left.toInt()
+        val top = visible.top.toInt()
+        val right = visible.right.toInt().coerceAtLeast(left + 1)
+        val bottom = visible.bottom.toInt().coerceAtLeast(top + 1)
+        val src = android.graphics.Rect(left, top, right, bottom)
         val decoded = withContext(Dispatchers.IO) { image.loadRegion(src, sample) }
-        if (decoded != null) region = RegionDraw(src, decoded.asImageBitmap())
+        if (decoded != null) region = RegionDraw(left, top, right, bottom, decoded)
     }
 
     Box(modifier) {
@@ -219,35 +225,34 @@ private fun MapCanvas(
                 .fillMaxSize()
                 .onSizeChanged { viewport = it }
                 .pointerInput(loaded) {
-                    androidx.compose.foundation.gestures.detectTransformGestures { centroid, pan, zoom, _ ->
+                    detectTransformGestures { centroid, pan, zoom, _ ->
                         if (scale <= 0f) return@detectTransformGestures
                         val minScale = fitScale * 0.5f
                         val maxScale = 40f
-                        var newScale = (scale * zoom).coerceIn(minScale, maxScale)
-                        var newOffset = offset + pan
-                        newOffset = clampOffset(newOffset, newScale)
+                        val zoomed = (scale * zoom).coerceIn(minScale, maxScale)
+                        var newOffset = clampOffset(offset + pan, zoomed)
                         val imagePoint = (centroid - newOffset) / scale
-                        newOffset = centroid - imagePoint * newScale
-                        newScale = newScale.coerceIn(minScale, maxScale)
-                        offset = clampOffset(newOffset, newScale)
-                        scale = newScale
+                        newOffset = centroid - imagePoint * zoomed
+                        offset = clampOffset(newOffset, zoomed)
+                        scale = zoomed
                     }
                 }
         ) {
             region?.let { rd ->
-                val dstX = offset.x + rd.rect.left * scale
-                val dstY = offset.y + rd.rect.top * scale
-                val dstW = (rd.rect.width * scale).roundToInt()
-                val dstH = (rd.rect.height * scale).roundToInt()
+                val dstX = (offset.x + rd.left * scale).roundToInt()
+                val dstY = (offset.y + rd.top * scale).roundToInt()
+                val dstW = ((rd.right - rd.left) * scale).roundToInt()
+                val dstH = ((rd.bottom - rd.top) * scale).roundToInt()
                 if (dstW > 0 && dstH > 0) {
-                    drawImage(
-                        image = rd.bitmap,
-                        srcOffset = IntOffset.Zero,
-                        srcSize = IntSize(rd.bitmap.width, rd.bitmap.height),
-                        dstOffset = IntOffset(dstX.roundToInt(), dstY.roundToInt()),
-                        dstSize = IntSize(dstW, dstH),
-                        filterQuality = FilterQuality.Medium
-                    )
+                    drawIntoCanvas { canvas ->
+                        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                        canvas.nativeCanvas.drawBitmap(
+                            rd.bitmap,
+                            android.graphics.Rect(rd.left, rd.top, rd.right, rd.bottom),
+                            android.graphics.Rect(dstX, dstY, dstX + dstW, dstY + dstH),
+                            paint
+                        )
+                    }
                 }
             }
 
@@ -257,11 +262,7 @@ private fun MapCanvas(
                 val cy = offset.y + p[1].toFloat() * scale
                 val accuracyPx = (f.accuracyMeters / metersPerPixel * scale).toFloat()
                 if (accuracyPx > 6f && accuracyPx.isFinite()) {
-                    drawCircle(
-                        color = Color(0x221565C0),
-                        radius = accuracyPx,
-                        center = Offset(cx, cy)
-                    )
+                    drawCircle(color = Color(0x221565C0), radius = accuracyPx, center = Offset(cx, cy))
                 }
                 drawCircle(color = Color.White, radius = 9.dp.toPx(), center = Offset(cx, cy))
                 drawCircle(color = Color(0xFF1565C0), radius = 7.dp.toPx(), center = Offset(cx, cy))
@@ -271,8 +272,8 @@ private fun MapCanvas(
         Button(
             onClick = {
                 val f = fix ?: return@Button
-                val p = map.wgs84ToPixel(GeoPoint(f.lat, f.lon))
                 if (scale <= 0f) return@Button
+                val p = map.wgs84ToPixel(GeoPoint(f.lat, f.lon))
                 offset = clampOffset(
                     Offset(
                         viewport.width / 2f - p[0].toFloat() * scale,
