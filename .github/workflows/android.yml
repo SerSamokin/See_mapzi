@@ -24,10 +24,25 @@ jobs:
           gradle-version: "8.7"
 
       - name: Unit tests (MapCore)
-        run: gradle --no-daemon --stacktrace :mapcore:testDebugUnitTest
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace :mapcore:testDebugUnitTest 2>&1 | tee build.log
 
       - name: Build debug APK
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
+        run: |
+          set -o pipefail
+          gradle --no-daemon --stacktrace :app:assembleDebug 2>&1 | tee -a build.log
+
+      - name: Publish build log on failure
+        if: failure()
+        run: |
+          git config user.name "alpha-nav-ci"
+          git config user.email "alpha-nav-ci@users.noreply.github.com"
+          if [ -f build.log ]; then tail -c 300000 build.log > build-tail.log; else echo "no gradle log" > build-tail.log; fi
+          git checkout -b buildlog
+          git add -f build-tail.log
+          git commit -m "build log ${GITHUB_RUN_NUMBER}"
+          git push -f origin buildlog
 
       - name: Show test summary
         if: always()
