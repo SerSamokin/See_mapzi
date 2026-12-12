@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "ALPHA-NAV"
-include(":app", ":mapcore", ":locationcore", ":transportapi")
+include(":app", ":mapcore", ":locationcore", ":transportapi", ":ozf2")

@@ -23,10 +23,10 @@ jobs:
         with:
           gradle-version: "8.7"
 
-      - name: Unit tests (MapCore)
+      - name: Unit tests (MapCore + OZF2)
         run: |
           set -o pipefail
-          gradle --no-daemon --stacktrace :mapcore:testDebugUnitTest 2>&1 | tee build.log
+          gradle --no-daemon --stacktrace :mapcore:testDebugUnitTest :ozf2:test 2>&1 | tee build.log
 
       - name: Build debug APK
         run: |
