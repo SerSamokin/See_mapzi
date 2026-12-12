@@ -143,9 +143,11 @@ class Ozf2File:
                                f"базовый уровень {width}x{height} не совпадает с заголовком")
             expected_cols = (width + TILE_W - 1) // TILE_W
             expected_rows = (height + TILE_H - 1) // TILE_H
-            if cols != expected_cols or rows != expected_rows:
+            # Сетка может быть на тайл больше: уменьшенные уровни округляются
+            # от исходного размера (например, 560x704 при 64px даёт 9x12).
+            if cols < expected_cols or rows < expected_rows:
                 raise OzfError("BAD_INDEX",
-                               f"сетка тайлов {cols}x{rows} не соответствует {width}x{height}")
+                               f"сетка тайлов {cols}x{rows} меньше, чем требует {width}x{height}")
             raw_palette = self._read(PALETTE_ENTRIES * 4)
             palette = [(raw_palette[i * 4 + 2], raw_palette[i * 4 + 1], raw_palette[i * 4])
                        for i in range(PALETTE_ENTRIES)]

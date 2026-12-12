@@ -232,8 +232,10 @@ class Ozf2Raster private constructor(
                 }
                 val expectCols = (lw + TILE_W - 1) / TILE_W
                 val expectRows = (lh + TILE_H - 1) / TILE_H
-                if (cols != expectCols || rows != expectRows) {
-                    throw Ozf2Exception("BAD_INDEX", "сетка ${cols}x$rows не соответствует ${lw}x$lh")
+                // Сетка может быть на тайл больше: уменьшенные уровни округляются
+                // от исходного размера (например, 560x704 при 64px даёт 9x12).
+                if (cols < expectCols || rows < expectRows) {
+                    throw Ozf2Exception("BAD_INDEX", "сетка ${cols}x$rows меньше, чем требует ${lw}x$lh")
                 }
 
                 val paletteBytes = ByteArray(256 * 4)
