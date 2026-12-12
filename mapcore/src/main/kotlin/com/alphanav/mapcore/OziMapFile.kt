@@ -118,25 +118,32 @@ object OziMapParser {
         return OziCalibrationPoint(px, py, lat.first, lon.first)
     }
 
-    /** Читает угол: "deg,d,m,s,H" либо десятичные градусы. Возвращает значение и позицию после него. */
+    /** Читает угол: "deg,[d[,m[,s]],H]" либо десятичные градусы. Возвращает значение и позицию после него. */
     private fun readAngle(t: List<String>, start: Int): Pair<Double, Int>? {
         var i = start
         if (i >= t.size) return null
 
         if (t[i].equals("deg", ignoreCase = true)) {
-            val d = t.getOrNull(i + 1)?.toDoubleOrNull() ?: return null
-            val m = t.getOrNull(i + 2)?.toDoubleOrNull() ?: return null
-            val s = t.getOrNull(i + 3)?.toDoubleOrNull() ?: return null
-            var j = i + 4
+            i++
+            val nums = mutableListOf<Double>()
+            while (i < t.size && nums.size < 3) {
+                val v = t[i].toDoubleOrNull() ?: break
+                nums.add(v)
+                i++
+            }
+            if (nums.isEmpty()) return null
             var sign = 1.0
-            val hemi = t.getOrNull(j)
+            val hemi = t.getOrNull(i)
             if (hemi != null) {
                 when (hemi.uppercase(Locale.ROOT)) {
-                    "S", "W" -> { sign = -1.0; j++ }
-                    "N", "E" -> j++
+                    "S", "W" -> { sign = -1.0; i++ }
+                    "N", "E" -> i++
                 }
             }
-            return Pair(sign * (d + m / 60.0 + s / 3600.0), j)
+            val deg = nums[0] +
+                (nums.getOrNull(1) ?: 0.0) / 60.0 +
+                (nums.getOrNull(2) ?: 0.0) / 3600.0
+            return Pair(sign * deg, i)
         }
 
         val v = t[i].toDoubleOrNull() ?: return null
