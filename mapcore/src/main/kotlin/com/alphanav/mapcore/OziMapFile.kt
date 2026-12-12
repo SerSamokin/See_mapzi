@@ -71,7 +71,7 @@ object OziMapParser {
                 lower.startsWith("projection setup") -> {
                     setup = rest.split(',').map { it.trim().toDoubleOrNull() }
                 }
-                lower.startsWith("datum") -> datum = rest.trim()
+                lower == "datum" || lower.endsWith(" datum") -> datum = rest.trim()
                 lower == "mmpll" -> {
                     mm = rest.split(',').mapNotNull { it.trim().toDoubleOrNull() }.firstOrNull()
                 }
