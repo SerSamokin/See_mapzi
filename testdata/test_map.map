@@ -1,0 +1,19 @@
+OziExplorer Map Data File Version 2.2
+test_map.png
+Synthetic test map (not a real topographic map)
+1 ,Map Code,
+WGS 84,Latitude,Longitude
+ 1.000000,1.000000
+IWH,1200,1000
+Map Projection,Latitude/Longitude
+Projection Setup,,,,,,,,,,
+Map Datum,WGS 84
+MMPLL,1,0.0001000,0.0001000
+
+Point01,xy, 0, 0,in, 54.650000, 36.200000
+Point02,xy, 1200, 0,in, 54.650000, 36.320000
+Point03,xy, 1200, 1000,in, 54.550000, 36.320000
+Point04,xy, 0, 1000,in, 54.550000, 36.200000
+
+# SCHOOL29: 54.597256, 36.263763
+# approx meters per pixel: 6.45

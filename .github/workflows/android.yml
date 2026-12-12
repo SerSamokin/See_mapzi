@@ -1,0 +1,55 @@
+name: android
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Unit tests (MapCore)
+        run: gradle --no-daemon --stacktrace :mapcore:testDebugUnitTest
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Show test summary
+        if: always()
+        run: |
+          echo "=== unit test results ==="
+          find . -name "TEST-*.xml" -print -exec grep -h "<testsuite " {} \; || true
+
+      - name: Upload APK artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-nav-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish APK to apk branch
+        if: success()
+        run: |
+          git config user.name "alpha-nav-ci"
+          git config user.email "alpha-nav-ci@users.noreply.github.com"
+          cp app/build/outputs/apk/debug/app-debug.apk ALPHA-NAV-debug.apk
+          git checkout -b apk
+          git add -f ALPHA-NAV-debug.apk
+          git commit -m "APK build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
+          git push -f origin apk
