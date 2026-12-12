@@ -1,0 +1,469 @@
+================================================================================
+ ALPHA-NAV-01-ARCHITECTURE.txt
+ Проект: ALPHA-NAV — автономная навигация по растровым картам OziExplorer
+         с передачей координат в Suunto Ambit 1
+ Этап: ALPHA-NAV-01 — исследование и архитектура
+ Дата: 12.12.2026
+ Статус: ЧЕРНОВИК НА УТВЕРЖДЕНИЕ. Разработка не начата.
+================================================================================
+
+ОБОЗНАЧЕНИЯ
+  [ФАКТ]        — проверено по исходникам/документации/API, в конце строки ссылки.
+  [ПРЕДПОЛОЖ.]  — вывод, оценка или допущение; требует подтверждения.
+
+ГРАНИЦЫ ЭТОГО ЭТАПА (соблюдено)
+  - Пакеты не устанавливались.
+  - Запись в часы не выполнялась.
+  - Проект ambit-nav не изменялся (в этом рабочем окружении его файлов нет).
+  - Исходники openambit не изменялись, бинарники не трогались.
+  - Код приложения не создавался — только исследование и архитектура.
+
+--------------------------------------------------------------------------------
+0. КРАТКИЙ ИТОГ (что предлагается)
+--------------------------------------------------------------------------------
+  1) Картография: собственный слой Kotlin + C++/JNI. Парсер .MAP пишем сами,
+     декодер OZF2/OZFX3 берём за основу из Androzic (src/main/jni/ozfdecoder.cpp,
+     GPLv3) либо реализуем по опубликованной спецификации формата. [ФАКТ][1][3][18]
+  2) OZF4 не поддерживаем принципиально: формат с усиленным шифрованием, публичной
+     спецификации нет, GDAL удалил драйвер OZF2/OZFX3 в 3.11. [ФАКТ][6][7]
+  3) Транспорт: libambit из openambit (GPLv3) БЕЗ изменений исходников плюс наш
+     собственный hidapi-бэкенд под Android USB (тот же приём, что в Sommet).
+     [ФАКТ][10][11][20][21]
+  4) Лицензия проекта — GPLv3 (GPL-3.0-or-later). Это следствие линковки libambit
+     и использования кода Androzic. [ФАКТ][1][3][10][11]
+  5) Стек: Kotlin + Jetpack Compose, Room, LocationManager (без Google Play
+     Services), C++17/NDK для декодера и транспорта, APK собирается в GitHub Actions.
+  6) Порядок работ: M0 каркас, M1 карта и GPS, M2 POI/цель/GPX, M3 транспорт
+     только чтение, M4 запись POI (отдельное разрешение Сергея).
+
+--------------------------------------------------------------------------------
+1. ПОДХОДЯЩИЕ ОТКРЫТЫЕ ПРОЕКТЫ
+--------------------------------------------------------------------------------
+
+1.1 Androzic — Android-навигатор по картам OziExplorer
+    Ссылка: github.com/andreynovikov/Androzic [1]
+
+    - Язык Java + JNI C++. Лицензия GPL-3.0; в F-Droid пакет com.androzic,
+      лицензия GPL-3.0-only, описание «ozf2, ozfx3». [ФАКТ][1][4]
+    - Активность: последний push 28.08.2015, последний релиз 2.3 — 19.07.2016.
+      [ФАКТ][1]
+    - Сборка: build.gradle построен на плагине 'com.android.model.application'
+      (экспериментальный Android Gradle Plugin), compileSdk 23, buildTools 23.0.0,
+      minSdk 8, targetSdk 21; gradle wrapper отсутствует. Плагин удалён из
+      современных AGP, значит «собрать как есть» нельзя. [ФАКТ][2]
+    - Полнота исходников: master и тег 2.3 ссылаются на отсутствующие в репозитории
+      классы com.androzic.map.ozf.OzfMap, Grid, map.mbtiles.*, map.rmaps.*,
+      com.jhlabs.map.*; модуль :library, на который ссылается build.gradle, в дереве
+      отсутствует. Репозиторий неполный и в текущем виде не компилируется.
+      [ФАКТ][24]
+    - Что реально пригодно:
+        * src/main/jni/ozfdecoder.cpp (19 008 байт) — самодостаточный декодер
+          OZF2/OZFX3: таблица d1_key (расшифровка OZFX3), ozf_decode1,
+          ozf_decompress_tile (zlib), ozf_get_tile, Resize_HQ_4ch (качественное
+          масштабирование), JNI-точки openImageNative / closeImageNative /
+          getTileNative. [ФАКТ][3]
+        * src/main/java/com/androzic/map/MapLoader.java (22 306 байт) — разбор .MAP:
+          Datum, «IWH», «MMPLL», «Map Projection» (через PROJ4-строку),
+          «Projection Setup», калибровочные точки, зона UTM, пересчёт датума в
+          WGS84. [ФАКТ][24]
+
+    Вывод: Androzic — не готовый движок, подключаемый модулем, а набор пригодных
+    фрагментов (декодер и разбор .MAP) плюс ценный референс UX. Форк всего
+    приложения означал бы переписывание сборки, UI и восстановление утраченных
+    классов. [ФАКТ][2][24]
+
+1.2 openambit / libambit — библиотека протокола Suunto Ambit
+    Ссылка: github.com/openambitproject/openambit [10]
+
+    - C++, лицензия GPL-3.0 (файл src/libambit/COPYING); в корне репозитория
+      отдельного LICENSE нет; последний push 14.09.2023. [ФАКТ][10]
+    - Ambit 1 — кодовое имя «Bluebird», USB VID 0x1493, PID 0x0010. [ФАКТ][22][23]
+    - Для Ambit 1 используется драйвер ambit_device_driver_ambit, у которого есть
+      navigation_read и navigation_write. [ФАКТ][10]
+    - Ограничение по прошивке: Ambit 1 помечен как поддерживаемый только при
+      прошивке 2.1.0.0; записи для 1.9 / 1.6 / 1.1 / 0.0 имеют флаг
+      supported = false. [ФАКТ][23]
+    - Публичный API (libambit.h): libambit_navigation_read,
+      libambit_navigation_write, libambit_waypoint_append, libambit_date_time_set,
+      структура ambit_waypoint_t, перечисление movescount_waypoint_type_e (типы POI).
+      [ФАКТ][10]
+    - Открытие устройства: libambit_new() вызывает hid_open_path(device->path),
+      перечисление — через hid_enumerate(0,0). Значит hidapi можно подменить, не
+      меняя исходники libambit. [ФАКТ][10]
+
+    Вывод: libambit — правильный выбор транспорта: протокол отлажен, исходники
+    менять не требуется.
+
+1.3 Sommet — самый близкий рабочий образец (Android и Ambit 1)
+    Ссылка: github.com/skinnie/sommet, сайт skinnie.github.io/sommet [11][12]
+
+    - Лицензия GPL-3.0, активен (push 04.12.2026); стек: Python (десктоп),
+      Kotlin + React Native (Android), C/C++. [ФАКТ][11]
+    - Официально заявляет работу с Ambit 1 по USB-кабелю и через USB-OTG на Android:
+      «It connects over the USB cable to a computer, or to an Android phone with a
+      USB-OTG adapter». [ФАКТ][12]
+    - Android-часть: исходники libambit скопированы в
+      android/android/app/src/main/cpp/libambit/; вместо hidapi для ПК добавлен
+      hid-android.c, а libambit_android.c добавляет вход libambit_new_from_fd.
+      [ФАКТ][20]
+    - hid-android.c: hid_device хранит fd Android-USB, ep_in/ep_out; запись и чтение
+      идут через ioctl(USBDEVFS_BULK) по interrupt-эндпоинтам, с fallback на
+      control-передачу SET_REPORT. Комментарий в коде: «Android uses USBDEVFS_BULK
+      even for interrupt endpoints». [ФАКТ][20]
+    - Kotlin: connection.claimInterface(iface, true) (force отбирает интерфейс у
+      ядра), перебор эндпоинтов (interrupt или bulk), вызов
+      nativeAmbitInit(fd, epIn, epOut, vid, pid). [ФАКТ][21]
+    - В Sommet для Ambit 1/2 есть отдельный «legacy» путь записи сырых областей
+      (0x0b16, pmem20) для восстановления настроек и навигации. [ФАКТ][20][21]
+
+    Вывод: технику USB-обвязки берём как проверенную; архитектуру приложения нет
+    (React Native и модифицированный libambit нам не нужны).
+
+1.4 AmbitSync — старый Android-пример чтения логов через libambit
+    github.com/starryalley/AmbitSync, GPL-3.0, C, последний push 20.01.2022.
+    [ФАКТ][13]
+    Полезен как второй образец JNI-обвязки, но старше Sommet и только чтение логов.
+
+1.5 ambitiousread — reverse-engineered описание протокола Ambit
+    Документация: ambitiousread.readthedocs.io [14]
+
+    - Сообщения: 12-байтный заголовок (code 2 байта, flags, status, format, counter,
+      payloadsize 4 байта) плюс payload, little endian; коды, например,
+      0x0300 Set Date and Time, 0x0306 Get Device Status. [ФАКТ][14]
+
+    Полезно для отладки, разбора логов и для будущего Bluetooth-моста.
+
+1.6 Прочие компоненты
+    - Rust crate ozf2: только OZF2, read-only, OZFX3 отвергает, OZF4 нет; MIT или
+      Apache-2.0. Как единственный декодер не годится (нужен OZFX3). [ФАКТ][8]
+    - GDAL: драйвер OZI (OZF2/OZFX3) есть в GDAL 3.10 [5], в 3.11 удалён по RFC 108
+      с формулировкой «OZI now uses a new format v4 that has not been reverse
+      engineered» [6]. Драйвер MAP (.map) остаётся [9]. На Android GDAL не тащим:
+      тяжело собирать. [ФАКТ][5][6][9]
+    - tilers-tools (MIT): ozf_decoder.py, независимый декодер ozf2/ozfx3, удобен для
+      проверки нашего декодера на ПК. [ФАКТ][19]
+    - jhlabs Java Map Projection Library: частичный порт PROJ.4 на Java, Apache.
+      [ФАКТ][16]
+
+--------------------------------------------------------------------------------
+2. ПОДДЕРЖИВАЕМЫЕ ФОРМАТЫ КАРТ
+--------------------------------------------------------------------------------
+2.1 OziExplorer .MAP (калибровочный файл) — ОБЯЗАТЕЛЬНО.
+    - Текстовый файл рядом с изображением: Datum, проекция, «Projection Setup»,
+      размер изображения (IWH), масштаб (MMPLL), калибровочные точки
+      (пиксель — широта/долгота), иногда зона UTM. [ФАКТ][9][24]
+    - Кодировка часто windows-1251 — нужен автодетект (в Androzic charset
+      передаётся параметром). [ФАКТ][24]
+    - Обязательный минимум проекций: Lat/Lon, Mercator, Transverse Mercator/UTM.
+      Датумы: WGS84 и Пулково-1942 (SK-42) через 7-параметрическое преобразование
+      Гельмерта. [ПРЕДПОЛОЖ. — состав проекций зависит от карт Сергея]
+
+2.2 OZF2 — ОБЯЗАТЕЛЬНО.
+    - Тайловый индексированный растр: тайлы 64x64, zlib, несколько уровней
+      масштаба, палитра. Спецификация опубликована (hnedka, 2009) и зеркалирована в
+      sandbox GDAL; GDAL читает OZF2/OZFX3. [ФАКТ][5][18]
+
+2.3 OZFX3 — ОБЯЗАТЕЛЬНО.
+    - То же, что OZF2, плюс потайловое шифрование (в Androzic ключ d1_key, цикл
+      0x1A, ozf_decode1); обратно разобрано сообществом. [ФАКТ][3][18]
+
+2.4 OZF4 — НЕ ПОДДЕРЖИВАЕМ (осознанное решение).
+    - Конвертер Img2Ozf начиная с 3.17 выпускает OZF4; GDAL OZF4 не поддерживает; в
+      обсуждении gdal-dev: «the author of Ozi Explorer made ozf4 version that has
+      stronger encryption», бизнес-модель — продажа лицензий. [ФАКТ][7][6]
+    - Практика: если карта в OZF4, приложение честно сообщает, что формат не
+      поддерживается, и предлагает пересобрать карту в OZF2/OZFX3 или использовать
+      JPEG/PNG/TIFF + .MAP. [ПРЕДПОЛОЖ. — наличие у Сергея старого Img2Ozf]
+
+2.5 Дополнительно и дешёво (тот же интерфейс): JPEG/PNG/BMP + .MAP.
+    GeoTIFF и ECW в v1 не берём: ECW требует проприетарный SDK, GeoTIFF — отдельный
+    ридер. [ПРЕДПОЛОЖ.]
+
+--------------------------------------------------------------------------------
+3. ОГРАНИЧЕНИЯ ANDROID
+--------------------------------------------------------------------------------
+3.1 USB host.
+    - Нужен <uses-feature android:name="android.hardware.usb.host"/>, работа через
+      UsbManager, runtime-разрешение на устройство, затем claimInterface(force=true):
+      иначе HID-интерфейс удерживает ядро. [ФАКТ][17][21]
+    - «Сырой» fd берётся из UsbDeviceConnection.getFileDescriptor(); дальше либо
+      bulkTransfer из Java, либо ioctl из нативного кода (путь Sommet).
+      [ФАКТ][20][21]
+    - Каждое подключение часов требует диалога разрешения (кроме повторного
+      подключения к тому же устройству в рамках сессии). [ФАКТ][17]
+3.2 Нативный код.
+    - Нужен NDK/C++: декодер OZF и libambit. ABI arm64-v8a обязателен,
+      armeabi-v7a — по желанию. [ПРЕДПОЛОЖ.]
+3.3 Хранилище.
+    - Scoped storage: доступ к папке с картами через SAF (ACTION_OPEN_DOCUMENT_TREE)
+      с постоянным разрешением; .map и .ozf2 лежат рядом. [ФАКТ][17]
+3.4 GPS и автономность.
+    - Автономная работа означает LocationManager(GPS_PROVIDER) без Google Play
+      Services: FusedLocationProvider тянет GMS и сеть. [ПРЕДПОЛОЖ. — осознанный
+      выбор в пользу автономности]
+3.5 Фоновая работа.
+    - Длительная навигация с погашенным экраном требует foreground service и
+      wakelock, иначе система приостановит GPS и USB-сессию. [ПРЕДПОЛОЖ.]
+3.6 Сборка.
+    - В этом окружении нет JDK/Gradle/Android SDK, сборка только в CI (GitHub
+      Actions), как в проектах Meters и Sap_speaker. [проверено локально]
+3.7 Кодировки и «грязные» .MAP.
+    - Часть карт содержит нестандартные или пустые секции; нужен устойчивый парсер
+      с предупреждениями, а не падение (в Androzic: ProjectionException,
+      «Unimplemented projection»). [ФАКТ][24]
+
+--------------------------------------------------------------------------------
+4. РЕКОМЕНДУЕМЫЙ ТЕХНОЛОГИЧЕСКИЙ СТЕК
+--------------------------------------------------------------------------------
+  Язык и UI     Kotlin 2.x, Jetpack Compose (карта — Canvas с жестами)
+  minSdk        26 (Android 8); compileSdk/targetSdk — актуальные на момент старта
+  Сборка        AGP 8.x, Gradle 8.x, JDK 17, CI GitHub Actions, артефакт APK
+  Картография   Kotlin-парсер .MAP плюс C++17/NDK декодер OZF2/OZFX3 (JNI)
+  Проекции      своя реализация Mercator/TM/UTM и Гельмерт для Пулково-1942
+                (альтернатива: proj4j Apache-2.0, если нужно больше проекций)
+  Хранилище     Room (POI, треки, настройки); файлы карт через SAF
+  Геонавигация  LocationManager и собственная геодезия (haversine/Винсенти)
+  GPX           свой writer/parser GPX 1.1 без внешних зависимостей
+  Транспорт     vendored libambit (GPLv3, без правок), наш hidapi-бэкенд Android,
+                JNI-фасад, Kotlin-обёртка USB
+  Лицензия      GPL-3.0-or-later и NOTICE со ссылками на openambit и Androzic
+
+  Почему не форк Androzic:
+    - он не компилируется (старый AGP, отсутствующие классы), форк потянет
+      восстановление кода и переписывание UI. [ФАКТ][2][24]
+    - нужен чистый транспортный слой, которого в Androzic нет.
+    - компромисс: берём из Androzic только декодер (файл целиком, с сохранением
+      copyright) и идеи парсера .MAP.
+
+--------------------------------------------------------------------------------
+5. АРХИТЕКТУРА МОДУЛЕЙ
+--------------------------------------------------------------------------------
+Принцип: картография и транспорт не знают друг о друге. Связывает их только
+прикладной слой навигации (выбрал цель — сформировал точку для часов).
+
+  app (Compose UI, навигация по экранам, настройки)
+   |
+   +- feature:map      экран карты, жесты, слои, маркер позиции
+   +- feature:poi      список и редактор POI, поиск, импорт-экспорт
+   +- feature:nav      выбор цели, расстояние и азимут
+   +- feature:sync     экран часов: подключение, чтение, запись, время
+        |
+  +-----+-----------------------------+-------------------------------------+
+  | core:model                        | nav:core                            |
+  | GeoPoint, Poi, Waypoint, Track,   | расстояние, азимут, геодезия,        |
+  | DeviceInfo, WriteResult           | форматирование                       |
+  +-----------+-----------------------+---------------+---------------------+
+              |                                       |
+  maps:api (интерфейсы)                    transport:api (интерфейсы)
+   MapSource, TileProvider, Projection      AmbitLink, ReportPipe, AmbitWaypoint
+        |                                            |
+  +-----+--------------+                    +--------+--------------+
+  | maps:ozi           |                    | transport:ambit       |
+  | парсер .MAP        |                    | JNI-фасад и vendored  |
+  | OZF2/OZFX3         |                    | libambit (без правок) |
+  | тайловый кеш       |                    | плюс hid_android.c    |
+  +-----+--------------+                    +--------+--------------+
+        |                                            |
+  maps:jni (C++ ozfdecoder)              platform:usb (Kotlin UsbManager)
+                                                     |
+                                          transport:ble-bridge (заглушка,
+                                          будущий BT-мост)
+
+Ключевые контракты (эскиз, не финальный код):
+
+  interface MapSource {
+      val bounds: GeoBounds
+      val zoomLevels: Int
+      fun tile(level: Int, x: Int, y: Int): Bitmap?
+      fun geoToPixel(p: GeoPoint): PointF
+      fun pixelToGeo(p: PointF): GeoPoint
+  }
+
+  interface AmbitLink {
+      suspend fun connect(): DeviceInfo          // модель, прошивка, серийник
+      suspend fun readWaypoints(): List<AmbitWaypoint>
+      suspend fun writeWaypoints(points: List<AmbitWaypoint>): WriteResult
+      suspend fun setTime(instant: Instant)
+      fun close()
+  }
+
+  interface ReportPipe {                          // транспортный примитив
+      fun write(bytes: ByteArray): Int            // USB сегодня, BT-мост потом
+      fun read(buffer: ByteArray, timeoutMs: Int): Int
+      fun close()
+  }
+
+Поток «точка на карте — часы»:
+  feature:poi создаёт Poi, core:model, feature:nav выбирает цель,
+  transport:api AmbitWaypoint (имя до 15 символов, lat/lon, тип POI, время),
+  transport:ambit (libambit navigation_write), platform:usb.
+
+Поток «часы — карта»:
+  platform:usb, transport:ambit readWaypoints, core:model, feature:map.
+
+Разделение, которое даёт независимость:
+  - maps:* не импортирует классы транспорта;
+  - transport:* не знает о картах, координаты принимает как int32 в 1e-7 градуса;
+  - feature:nav — единственное место встречи двух миров.
+
+--------------------------------------------------------------------------------
+6. ПЛАН СОЗДАНИЯ МИНИМАЛЬНОГО ПРОТОТИПА
+--------------------------------------------------------------------------------
+M0. Каркас (0.5–1 день)
+    Репозиторий alpha-nav, Gradle/AGP, пустое приложение, CI с артефактом APK.
+    Критерий: зелёный билд, APK ставится на телефон.
+
+M1. Карта и позиция (3–5 дней)
+    Парсер .MAP (Datum, IWH, MMPLL, Map Projection, Projection Setup, точки),
+    JNI-декодер OZF2/OZFX3 на базе ozfdecoder.cpp, тайловый LRU-кеш, Canvas с
+    pan/zoom, маркер GPS через LocationManager без сети.
+    Критерий: тестовая карта района открывается офлайн, позиция совпадает с
+    контрольной точкой в пределах 30–50 м.
+
+M2. POI, цель, GPX (2–3 дня)
+    Room: создание точки тапом, редактирование, удаление, список. Выбор цели с
+    расстоянием и азимутом, стрелка-указатель. Экспорт GPX 1.1.
+    Критерий: GPX открывается в стороннем ПО, расстояния сверены с картой.
+
+M3. Транспорт, только чтение (2–4 дня)
+    libambit без правок плюс hidapi-бэкенд; USB-разрешение, claimInterface(force),
+    handshake, чтение списка POI и времени часов. Запись не выполняется.
+    Критерий: список POI с часов совпадает с меню часов один к одному.
+
+M4. Запись POI (только после отдельного разрешения Сергея)
+    Запись одной точки, чтение до и после, сравнение, SCHOOL29 как эталон.
+    Обязательно: дамп области памяти перед записью и план отката.
+    Критерий: точка видна в меню часов, остальные POI не изменились.
+
+Итого до M3: около 8–14 рабочих дней (оценка). M4 — отдельный этап с риском для
+часов.
+
+--------------------------------------------------------------------------------
+7. ОСНОВНЫЕ ТЕХНИЧЕСКИЕ РИСКИ
+--------------------------------------------------------------------------------
+ 1. Карты в OZF4 не откроются. Влияние высокое. Что делаем: детект формата при
+    импорте, честное сообщение, просьба дать OZF2/OZFX3. [ФАКТ][6][7]
+ 2. Прошивка Ambit 1 ниже 2.1 не поддерживается libambit. Влияние высокое.
+    Проверять версию сразу после handshake; при версии ниже 2.1 остановиться и
+    обсудить, без тихого патча. [ФАКТ][23]
+ 3. Запись POI в PMEM может повредить память часов. Влияние критическое. Только M4,
+    дамп, один слот, проверка до и после, откат.
+ 4. Androzic неполный и не собирается. Влияние среднее. Берём только
+    ozfdecoder.cpp (GPLv3), сборку не тащим. [ФАКТ][2][24]
+ 5. Ошибки датумов (Пулково-1942/SK-42). Влияние среднее. Поддержка
+    7-параметрического перехода и предупреждение при не-WGS84.
+ 6. Нестабильный USB: переподключения, занятый ядром HID-интерфейс, таймауты.
+    Влияние высокое. claimInterface(force), reconnect-контроллер, таймауты, лог.
+    [ФАКТ][20][21]
+ 7. Лимит POI в часах: у Ambit2 общий пул 100 с маршрутами [15], для Ambit 1 не
+    подтверждён. Влияние среднее. Считать занятые слоты, отказывать мягко.
+ 8. Производительность декодирования тайлов. Влияние среднее. LRU-кеш, декод в
+    фоне, ограничение зума.
+ 9. GPLv3 обязательна. Влияние детерминированное. Принять как решение (проект
+    открытый) либо писать протокол с нуля. [ФАКТ][1][3][10]
+10. BT-мост для Ambit 1: у первых часов Bluetooth нет (в Sommet BT-связь описана
+    для Ambit3). Влияние высокое на будущую фазу. Транспорт абстрагирован
+    (ReportPipe), мост — отдельное устройство с USB-host. [ПРЕДПОЛОЖ.][12]
+11. Фоновые ограничения Android 14/15. Влияние среднее. Foreground service плюс
+    wakelock.
+12. Разные модели и прошивки Ambit. Влияние низкое. Таблица VID/PID и отказ для
+    неизвестных. [ФАКТ][22]
+
+--------------------------------------------------------------------------------
+8. ПОДТВЕРЖДЁННЫЕ ФАКТЫ И ПРЕДПОЛОЖЕНИЯ
+--------------------------------------------------------------------------------
+8.1 Факты (проверено)
+  A. Androzic: GPL-3.0, Java + JNI, последний push 2015, релиз 2.3 в 2016.
+     [1][2][4]
+  B. Androzic build.gradle: com.android.model.application, compileSdk 23, minSdk 8,
+     targetSdk 21 — современной сборкой не собирается. [2]
+  C. В репозитории отсутствуют классы, на которые ссылается MapLoader
+     (OzfMap, Grid, mbtiles, rmaps, jhlabs), и модуль :library. [24]
+  D. ozfdecoder.cpp содержит полный декодер OZF2/OZFX3 с JNI-интерфейсом. [3]
+  E. GDAL до 3.10 читает OZF2/OZFX3, в 3.11 драйвер удалён (RFC 108). [5][6]
+  F. OZF4 имеет усиленное шифрование и не поддерживается GDAL и открытыми
+     библиотеками; Img2Ozf начиная с 3.17 делает OZF4. [6][7]
+  G. libambit: GPL-3.0; Ambit 1 = Bluebird, VID 0x1493 PID 0x0010; поддерживается
+     прошивка 2.1.0.0, более старые помечены supported=false. [10][22][23]
+  H. libambit открывает устройство через hid_open_path(path), перечисление через
+     hid_enumerate(0,0), то есть hidapi можно подменить без правок libambit. [10]
+  I. Sommet реализует Android-транспорт: claimInterface(force=true), эндпоинты,
+     hidapi поверх fd через ioctl, вход libambit_new_from_fd. [20][21]
+  J. Sommet официально поддерживает Ambit 1 по USB-OTG на Android. [12]
+  K. Протокол Ambit: 12-байтный заголовок, little endian, коды 0x0300 (время) и
+     0x0306 (статус). [14]
+  L. Rust ozf2: только OZF2, MIT или Apache-2.0. [8]
+  M. jhlabs map projection — Apache-лицензия. [16]
+  N. В локальном окружении нет JDK/Gradle/Android SDK, сборка только в CI.
+     [проверено локально]
+  O. Проекта ambit-nav в этом окружении нет (поиск по домашнему каталогу не нашёл
+     файлов). [проверено локально]
+
+8.2 Предположения (требуют подтверждения)
+  P1. Прошивка Ambit 1 у Сергея 2.1 или новее: иначе запись в ambit-nav была бы
+      невозможна без обхода, как в Sommet.
+  P2. Запись POI на Ambit 1 проходит через штатный navigation_write, без записи
+      сырой области (в Sommet такой путь есть, значит риск существует).
+  P3. Карты Сергея в .ozf2/.ozfx3 (либо JPEG/PNG + .MAP), а не в .ozf4.
+  P4. Лимит POI на Ambit 1 сопоставим с Ambit 2 (около 100, общий пул с
+      маршрутами); официально для Ambit 1 не подтверждён.
+  P5. Compose-Canvas достаточно для плавного pan/zoom больших растровых карт при
+      тайловом кеше.
+  P6. Пулково-1942 нужен; если все карты WGS84, блок можно не делать.
+  P7. Оценки M0–M4 реальны при работе через CI и без доступа к часам на каждом шаге.
+  P8. BT-мост — отдельное устройство (ESP32 и подобное с USB-host), так как у
+      Ambit 1 нет Bluetooth.
+
+--------------------------------------------------------------------------------
+9. ОТКРЫТЫЕ ВОПРОСЫ К СЕРГЕЮ (нужны до старта разработки)
+--------------------------------------------------------------------------------
+  Q1. Где находится проект ambit-nav и на каком стеке он сделан (Java/Kotlin/C++,
+      libambit или собственная реализация протокола)? Можно ли получить его код и
+      лог успешного handshake как эталон?
+  Q2. Какая версия прошивки у Ambit 1 (видно в меню часов)? Какие карты реально
+      используются: .ozf2/.ozfx3 или .ozf4? Можно ли прислать одну тестовую пару
+      .map + .ozf2?
+  Q3. Согласны ли вы на лицензию GPLv3 для ALPHA-NAV (следствие libambit и кода
+      Androzic)?
+  Q4. Подтверждаете порядок: сначала карта и POI на телефоне (M1–M2), транспорт
+      позже (M3), запись только в M4 после отдельного разрешения?
+  Q5. Нужна ли поддержка Пулково-1942/SK-42, или все карты в WGS84?
+
+--------------------------------------------------------------------------------
+10. ЧТО НЕ ДЕЛАЛОСЬ (во исполнение ограничений)
+--------------------------------------------------------------------------------
+  - Не устанавливались пакеты.
+  - Не выполнялась запись в часы.
+  - Не изменялись ambit-nav, openambit, бинарники.
+  - Код приложения не писался: этап завершается этим документом.
+
+================================================================================
+ КОНЕЦ ALPHA-NAV-01-ARCHITECTURE.txt
+ Ждём решения Сергея. Дальнейшие шаги только после утверждения архитектуры.
+================================================================================
+
+Sources:
+[1] https://github.com/andreynovikov/Androzic — Androzic: репозиторий (GPL-3.0, Java)
+[2] https://raw.githubusercontent.com/andreynovikov/Androzic/master/build.gradle — Androzic build.gradle (AGP com.android.model.application, compileSdk 23, minSdk 8)
+[3] https://raw.githubusercontent.com/andreynovikov/Androzic/master/src/main/jni/ozfdecoder.cpp — Androzic ozfdecoder.cpp (декодер OZF2/OZFX3, JNI)
+[4] https://f-droid.org/packages/com.androzic — F-Droid: Androzic (ozf2/ozfx3), GPL-3.0-only
+[5] https://gdal.org/en/release-3.10/drivers/raster/ozi.html — GDAL 3.10: OZI -- OZF2/OZFX3 raster driver
+[6] https://gdal.org/en/stable/development/rfc/rfc108_driver_removal_3_11.html — GDAL RFC 108: удаление драйверов в 3.11 (OZI OZF2/OZFX3)
+[7] https://lists.osgeo.org/pipermail/gdal-dev/2020-September/052708.html — gdal-dev: OZF4 и усиленное шифрование
+[8] https://docs.rs/ozf2/latest/ozf2 — Rust crate ozf2: только OZF2, MIT/Apache-2.0
+[9] https://gdal.org/en/stable/drivers/raster/map.html — GDAL: MAP -- OziExplorer .MAP driver
+[10] https://github.com/openambitproject/openambit — openambit/libambit: репозиторий (C++, GPL-3.0)
+[11] https://github.com/skinnie/sommet — Sommet: репозиторий (GPL-3.0, Android/RN/Kotlin)
+[12] https://skinnie.github.io/sommet/ambit — Sommet: Ambit 1st generation, USB-OTG на Android
+[13] https://github.com/starryalley/AmbitSync — AmbitSync: старый Android+libambit пример
+[14] https://ambitiousread.readthedocs.io/en/latest/messages.html — ambitious/read: протокол Ambit, формат сообщений
+[15] https://www.suunto.com/Support/Product-support/suunto_ambit2/suunto_ambit2/navigation/poi-navigation — Suunto Ambit2: лимит 100 POI (общий с маршрутами)
+[16] http://jhlabs.com/java/maps/proj — jhlabs Java Map Projection Library (порт PROJ.4, Apache)
+[17] https://developer.android.com/develop/connectivity/usb/host — Android: USB host (UsbManager, разрешения, интерфейсы)
+[18] http://trac.osgeo.org/gdal/browser/sandbox/klokan/ozf/ozf-binary-format-description.txt — Спецификация бинарного формата OZF2/OZFX3 (зеркало в GDAL sandbox)
+[19] https://github.com/vss-devel/tilers-tools — tilers-tools: ozf_decoder.py (MIT), независимый декодер ozf2/ozfx3
+[20] https://raw.githubusercontent.com/skinnie/sommet/main/android/android/app/src/main/cpp/libambit/hidapi/hid-android.c — Sommet hid-android.c: hidapi поверх Android USB fd
+[21] https://raw.githubusercontent.com/skinnie/sommet/main/android/android/app/src/main/java/com/ambitsyncmodern/usb/AmbitUsbModule.kt — Sommet AmbitUsbModule.kt: claimInterface(force), endpoints, nativeAmbitInit
+[22] https://raw.githubusercontent.com/openambitproject/openambit/master/src/libambit/libambit.rules — openambit libambit.rules: VID 0x1493, Ambit1 PID 0x0010
+[23] https://raw.githubusercontent.com/openambitproject/openambit/master/src/libambit/device_support.c — openambit device_support.c: поддержка прошивок Ambit 1
+[24] https://raw.githubusercontent.com/andreynovikov/Androzic/master/src/main/java/com/androzic/map/MapLoader.java — Androzic MapLoader.java: парсер .MAP (Datum, IWH, MMPLL, проекции)
